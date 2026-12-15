@@ -4,11 +4,12 @@ Run with:  streamlit run app.py
 """
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pandas as pd
 import streamlit as st
 
+from services import bucket
 from services.checks import run_checks, verdict
 from services.docai import HEADER_FIELDS, extract_invoice, to_number
 
@@ -78,6 +79,15 @@ def main():
             st.rerun()
 
     st.title("🧾 DocIntel: invoice parsing")
+    review, inbox = st.tabs(["Upload and review", "Inbox (bucket)"])
+    with review:
+        review_tab(ss)
+    with inbox:
+        inbox_tab()
+
+
+# ---------- tab 1: upload here, parse here, review and correct ----------
+def review_tab(ss):
     st.caption("Upload an invoice. Document AI extracts it, rule checks verify it, "
                "you fix anything that's wrong, then save and export.")
 
@@ -159,6 +169,85 @@ def main():
         st.dataframe(history, hide_index=True, width="stretch")
         st.download_button("Download history (CSV)", history.to_csv(index=False),
                            file_name="docintel_history.csv", mime="text/csv")
+
+
+# ---------- tab 2: event-driven, the cloud function does the work ----------
+def show_result(record: dict):
+    """Show one result from processed/: verdict, checks, fields, line items."""
+    (st.success if record["verdict"] == "READY" else st.warning)(f"Verdict: {record['verdict']}")
+    left, right = st.columns([1, 1], gap="large")
+    with left:
+        st.markdown("**Checks**")
+        for r in record["checks"]:
+            icon = "✅" if r["status"] == "pass" else "❌"
+            st.markdown(f"{icon} **{r['check']}**  \n{r['detail']}")
+    with right:
+        st.markdown("**Fields**")
+        confidence = record.get("confidence", {})
+        st.dataframe(pd.DataFrame([{"Field": label, "Value": record["fields"].get(key, ""),
+                                    "Confidence": f"{confidence[key]:.0%}" if key in confidence else ""}
+                                   for key, label in HEADER_FIELDS.items()]),
+                     hide_index=True, width="stretch")
+    st.markdown("**Line items**")
+    st.dataframe(pd.DataFrame(record["line_items"], columns=LINE_COLUMNS), hide_index=True, width="stretch")
+
+
+def inbox_tab():
+    if not bucket.BUCKET_NAME:
+        st.info("Add BUCKET_NAME to your .env to use the inbox.")
+        return
+    st.caption(f"Files sent here go to gs://{bucket.BUCKET_NAME}/incoming/. The Cloud Run function "
+               "processes each one automatically and writes the result to processed/.")
+
+    # 1. send files to the bucket, then wait for the cloud function's results
+    files = st.file_uploader("Send invoices to the bucket", type=list(MIME_TYPES),
+                             accept_multiple_files=True, key="inbox_upload")
+    if files and st.button(f"Send {len(files)} file(s) to the bucket", type="primary"):
+        sent_at = datetime.now(timezone.utc)
+        for f in files:
+            bucket.upload_invoice(f.getvalue(), f.name, f.type)
+        waiting = {f.name: bucket.result_name_for(f.name) for f in files}
+        with st.status(f"Uploaded {len(files)} file(s). Waiting for the cloud function...", expanded=True) as status:
+            deadline = time.time() + 90                     # the first run can be slow (cold start)
+            while waiting and time.time() < deadline:
+                for name, result_name in list(waiting.items()):
+                    record = bucket.get_result(result_name, newer_than=sent_at)
+                    if record:
+                        st.write(f"{name}: **{record['verdict']}** "
+                                 f"({(datetime.now(timezone.utc) - sent_at).seconds} s)")
+                        del waiting[name]
+                if waiting:
+                    time.sleep(2)
+            if waiting:
+                status.update(label=f"Still waiting for {len(waiting)} file(s). Check Cloud Run logs, then refresh.",
+                              state="error")
+            else:
+                status.update(label="All files processed by the cloud function", state="complete")
+
+    # 2. everything already processed
+    st.subheader("Processed invoices")
+    st.button("Refresh")                                    # any click re-runs the page and re-reads the bucket
+    results = bucket.list_results()
+    if not results:
+        st.info("Nothing in processed/ yet. Send an invoice above, or upload one to incoming/ in the Console.")
+        return
+    ready = sum(r["verdict"] == "READY" for r in results)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Processed", len(results))
+    c2.metric("Ready", ready)
+    c3.metric("Needs review", len(results) - ready)
+    table = pd.DataFrame([{"Processed at": r.get("processed_at", "").replace("T", " ")[:19],
+                           "File": r["file"].removeprefix("incoming/"),
+                           "Supplier": r["fields"].get("supplier_name", ""),
+                           "Invoice #": r["fields"].get("invoice_id", ""),
+                           "Total": money(r["fields"].get("total_amount")),
+                           "Verdict": r["verdict"]} for r in results])
+    st.dataframe(table, hide_index=True, width="stretch")
+
+    # 3. open one result
+    labels = [f"{r['file'].removeprefix('incoming/')} · {r['verdict']}" for r in results]
+    choice = st.selectbox("Open a result", range(len(results)), format_func=lambda i: labels[i])
+    show_result(results[choice])
 
 
 if __name__ == "__main__":
