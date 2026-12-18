@@ -2,5 +2,8 @@ streamlit
 pandas
 google-cloud-documentai
 python-dotenv
+
 functions-framework
 google-cloud-storage
+
+google-adk
