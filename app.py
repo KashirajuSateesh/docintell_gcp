@@ -2,6 +2,7 @@
 the clerk corrects anything wrong, then saves and exports it.
 Run with:  streamlit run app.py
 """
+import asyncio
 import json
 import time
 from datetime import datetime, timezone
@@ -12,6 +13,11 @@ import streamlit as st
 from services import bucket
 from services.checks import run_checks, verdict
 from services.docai import HEADER_FIELDS, extract_invoice, to_number
+
+from google.adk.runners import InMemoryRunner
+from google.genai import types
+
+from agents.invoice_auditor.agent import root_agent
 
 MIME_TYPES = {"pdf": "application/pdf", "png": "image/png", "jpg": "image/jpeg",
               "jpeg": "image/jpeg", "tif": "image/tiff", "tiff": "image/tiff"}
@@ -79,11 +85,13 @@ def main():
             st.rerun()
 
     st.title("🧾 DocIntel: invoice parsing")
-    review, inbox = st.tabs(["Upload and review", "Inbox (bucket)"])
+    review, inbox, chat = st.tabs(["Upload and review", "Inbox (bucket)", "Ask the auditor"])
     with review:
         review_tab(ss)
     with inbox:
         inbox_tab()
+    with chat:
+        chat_tab(ss)
 
 
 # ---------- tab 1: upload here, parse here, review and correct ----------
@@ -248,6 +256,50 @@ def inbox_tab():
     labels = [f"{r['file'].removeprefix('incoming/')} · {r['verdict']}" for r in results]
     choice = st.selectbox("Open a result", range(len(results)), format_func=lambda i: labels[i])
     show_result(results[choice])
+
+# ---------- tab 3: chat with the ADK agent ----------
+@st.cache_resource
+def agent_runtime():
+    """One runner and one event loop for the whole app (created once, reused on every rerun)."""
+    return asyncio.new_event_loop(), InMemoryRunner(agent=root_agent, app_name="docintel")
+
+
+async def _ask_agent(runner, session_id: str, question: str):
+    """Send one question; return the final answer and the names of the tools the agent used."""
+    message = types.Content(role="user", parts=[types.Part(text=question)])
+    answer, tools_used = "", []
+    async for event in runner.run_async(user_id="clerk", session_id=session_id, new_message=message):
+        tools_used += [call.name for call in (event.get_function_calls() or [])]
+        if event.is_final_response() and event.content and event.content.parts:
+            answer = "".join(part.text or "" for part in event.content.parts)
+    return answer, tools_used
+
+
+def chat_tab(ss):
+    loop, runner = agent_runtime()
+    if "chat_session_id" not in ss:                       # one ADK session per browser session
+        session = loop.run_until_complete(
+            runner.session_service.create_session(app_name="docintel", user_id="clerk"))
+        ss.chat_session_id, ss.chat_history = session.id, []
+
+    st.caption("Ask about processed invoices, or ask the auditor to process a file from samples/.")
+    if st.button("New conversation"):
+        del ss["chat_session_id"]
+        st.rerun()
+
+    for msg in ss.chat_history:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["text"])
+            if msg.get("tools"):
+                st.caption("Tools used: " + ", ".join(msg["tools"]))
+
+    question = st.chat_input("Which invoices need review, and why?")
+    if question:
+        ss.chat_history.append({"role": "user", "text": question})
+        with st.spinner("The auditor is working..."):
+            answer, tools_used = loop.run_until_complete(_ask_agent(runner, ss.chat_session_id, question))
+        ss.chat_history.append({"role": "assistant", "text": answer or "(no answer)", "tools": tools_used})
+        st.rerun()
 
 
 if __name__ == "__main__":
