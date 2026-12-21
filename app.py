@@ -259,19 +259,50 @@ def inbox_tab():
 
 # ---------- tab 3: chat with the ADK agent ----------
 @st.cache_resource
+def setup_tracing():
+    """Send ADK's traces (agent, model and tool steps) to Cloud Trace. Runs once per app start."""
+    import os
+
+    from opentelemetry import trace
+    from opentelemetry.exporter.cloud_trace import CloudTraceSpanExporter
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    os.environ.setdefault("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")  # let ADK record prompts too
+
+    provider = TracerProvider(resource=Resource.create({"service.name": "docintel-streamlit"}))
+    provider.add_span_processor(BatchSpanProcessor(CloudTraceSpanExporter(project_id=os.environ["PROJECT_ID"])))
+    trace.set_tracer_provider(provider)
+    return provider
+
+
+@st.cache_resource
 def agent_runtime():
     """One runner and one event loop for the whole app (created once, reused on every rerun)."""
+    setup_tracing()
     return asyncio.new_event_loop(), InMemoryRunner(agent=root_agent, app_name="docintel")
 
 
 async def _ask_agent(runner, session_id: str, question: str):
-    """Send one question; return the final answer and the names of the tools the agent used."""
+    """Send one question; return the final answer and the tools used. Everything is recorded in Cloud Trace."""
+    from opentelemetry import trace
+
     message = types.Content(role="user", parts=[types.Part(text=question)])
     answer, tools_used = "", []
-    async for event in runner.run_async(user_id="clerk", session_id=session_id, new_message=message):
-        tools_used += [call.name for call in (event.get_function_calls() or [])]
-        if event.is_final_response() and event.content and event.content.parts:
-            answer = "".join(part.text or "" for part in event.content.parts)
+    with trace.get_tracer("docintel").start_as_current_span("chat_question") as span:
+        span.set_attribute("chat.question", question)
+        async for event in runner.run_async(user_id="clerk", session_id=session_id, new_message=message):
+            for call in event.get_function_calls() or []:          # the agent decided to call a tool
+                tools_used.append(call.name)
+                span.add_event("tool_call", {"tool": call.name, "args": json.dumps(call.args or {})})
+            for result in event.get_function_responses() or []:   # what the tool returned
+                span.add_event("tool_result", {"tool": result.name,
+                                               "result": json.dumps(result.response, default=str)[:2000]})
+            if event.is_final_response() and event.content and event.content.parts:
+                answer = "".join(part.text or "" for part in event.content.parts)
+        span.set_attribute("chat.tools_used", ", ".join(tools_used))
+        span.set_attribute("chat.answer", answer[:2000])
     return answer, tools_used
 
 

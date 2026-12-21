@@ -7,3 +7,6 @@ functions-framework
 google-cloud-storage
 
 google-adk
+
+opentelemetry-sdk
+opentelemetry-exporter-gcp-trace
