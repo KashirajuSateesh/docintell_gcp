@@ -1,7 +1,11 @@
 .env
 .venv/
 __pycache__/
-*.json
 output/
 practice/
-evals/results.json
+.adk/
+.pytest_cache/
+
+# block key files and other JSON, except the test cases
+*.json
+!evals/test_cases.json
