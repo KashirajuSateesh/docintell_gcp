@@ -2,6 +2,7 @@ streamlit
 pandas
 google-cloud-documentai
 python-dotenv
+pytest
 
 functions-framework
 google-cloud-storage
