@@ -15,12 +15,12 @@ load_dotenv(PROJECT_ROOT / ".env")
 from google.adk.agents import Agent  # noqa: E402
 
 from prompts import load_prompt  # noqa: E402
-from tools.invoice_tools import get_invoice, list_invoices, process_invoice, summarize_invoices  # noqa: E402
+from tools.auditor_tools import audit_invoice, list_invoices, search_contracts  # noqa: E402
 
 root_agent = Agent(
     name="invoice_auditor",
     model=os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
-    description="Answers questions about processed vendor invoices and processes new ones",
+    description="Audits vendor invoices against rule checks and their contracts.",
     instruction=load_prompt("invoice_auditor"),
-    tools=[get_invoice, list_invoices, process_invoice, summarize_invoices],
+    tools=[list_invoices, audit_invoice, search_contracts],
 )

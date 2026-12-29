@@ -289,7 +289,7 @@ async def _ask_agent(runner, session_id: str, question: str):
     from opentelemetry import trace
 
     message = types.Content(role="user", parts=[types.Part(text=question)])
-    answer, tools_used = "", []
+    answer, tools_used, sources = "", [], []
     with trace.get_tracer("docintel").start_as_current_span("chat_question") as span:
         span.set_attribute("chat.question", question)
         async for event in runner.run_async(user_id="clerk", session_id=session_id, new_message=message):
@@ -299,11 +299,13 @@ async def _ask_agent(runner, session_id: str, question: str):
             for result in event.get_function_responses() or []:   # what the tool returned
                 span.add_event("tool_result", {"tool": result.name,
                                                "result": json.dumps(result.response, default=str)[:2000]})
+                sources += (result.response or {}).get("clauses", [])
             if event.is_final_response() and event.content and event.content.parts:
                 answer = "".join(part.text or "" for part in event.content.parts)
         span.set_attribute("chat.tools_used", ", ".join(tools_used))
         span.set_attribute("chat.answer", answer[:2000])
-    return answer, tools_used
+        
+    return answer, tools_used, sources
 
 
 def chat_tab(ss):
@@ -323,13 +325,21 @@ def chat_tab(ss):
             st.markdown(msg["text"])
             if msg.get("tools"):
                 st.caption("Tools used: " + ", ".join(msg["tools"]))
+            if msg.get("sources"):
+                with st.expander(f"Clauses cited ({len(msg['sources'])})"):
+                    for s in msg["sources"]:
+                        st.markdown(f"**{s['citation']}** · {s['section']} · {s['source']}  \n{s['text']}")
 
     question = st.chat_input("Which invoices need review, and why?")
     if question:
         ss.chat_history.append({"role": "user", "text": question})
         with st.spinner("The auditor is working..."):
-            answer, tools_used = loop.run_until_complete(_ask_agent(runner, ss.chat_session_id, question))
-        ss.chat_history.append({"role": "assistant", "text": answer or "(no answer)", "tools": tools_used})
+            answer, tools_used, sources = loop.run_until_complete(
+                _ask_agent(runner, ss.chat_session_id, question))
+        setup_tracing().force_flush()                      # send this question's spans to Cloud Trace now
+        used = [s for s in sources if s["citation"] in (answer or "")]   # only clauses the answer cites
+        ss.chat_history.append({"role": "assistant", "text": answer or "(no answer)",
+                                "tools": tools_used, "sources": used})
         st.rerun()
 
 
