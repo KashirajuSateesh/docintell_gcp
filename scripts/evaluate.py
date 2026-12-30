@@ -66,4 +66,5 @@ async def main():
     sys.exit(0 if passed == len(results) else 1)
 
 
-asyncio.run(main())
+if __name__ == "__main__":      # run only when started directly, not when pytest imports it
+    asyncio.run(main())
