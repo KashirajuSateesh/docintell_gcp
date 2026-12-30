@@ -35,5 +35,38 @@ jobs:
 
       - name: Main only - release check
         if: github.ref == 'refs/heads/main'
-        run: |
-          echo "This is the main branch. You can add release checks here."
+        run: echo "Tests passed on main. Cloud Build deploys this commit to Cloud Run."
+
+  # Job 2: live tests against the real cloud (bucket, Vector Search, Gemini, agent).
+  # Only on main (or the manual button), and only after job 1 passes.
+  cloud-tests:
+    needs: test
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write            # lets GitHub prove its identity to Google (no key file)
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install requirements
+        run: pip install -r requirements.txt
+
+      - name: Log in to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/205655457818/locations/global/workloadIdentityPools/github-pool/providers/github
+          service_account: docintel-ci@docintel-517800.iam.gserviceaccount.com
+
+      - name: Write settings (.env) from the ENV_FILE variable
+        run: echo "${{ vars.ENV_FILE }}" > .env
+
+      - name: Run all tests (live)
+        run: pytest -v
